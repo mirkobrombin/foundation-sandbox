@@ -57,5 +57,13 @@ test "a cleared environment keeps only the variables set" {
     var sandbox = New()
     sandbox.ClearEnvironment()
     sandbox.SetVariable("GIO_USE_VFS", "local")
-    expect(sandbox.environment() == "GIO_USE_VFS=local\0")
+    expect(sandbox.environment() == "GIO_USE_VFS=local\0PWD=/\0")
+}
+
+test "PWD names the directory the program starts in" {
+    var sandbox = New()
+    sandbox.ClearEnvironment()
+    sandbox.SetVariable("PWD", "/elsewhere")
+    sandbox.ChangeDirectory("/usr")
+    expect(sandbox.environment() == "PWD=/usr\0")
 }

@@ -205,10 +205,7 @@ struct Sandbox {
         if self.tied {
             tie()
         }
-        var directory = "/"
-        if self.directory != "" {
-            directory = text.Copy(self.directory)
-        }
+        const directory = self.workingDirectory()
         const moved = linux.ChangeDirectory(directory)
         match moved {
             Ok: {}
@@ -241,14 +238,23 @@ struct Sandbox {
             const entry = entries.At(index)
             index += 1
             if self.cleared || entry == "" || self.overridden(entry) continue
+            if text.StartsWith(entry, "PWD=") continue
             kept.Append(text.Copy(entry))
         }
         index = 0
         while index < self.assignments.Len() {
-            kept.Append(text.Copy(self.assignments.At(index)))
+            const assignment = self.assignments.At(index)
             index += 1
+            if text.StartsWith(assignment, "PWD=") continue
+            kept.Append(text.Copy(assignment))
         }
+        kept.Append("PWD=" + self.workingDirectory())
         vector(kept)
+    }
+
+    fn workingDirectory(self) String {
+        if self.directory == "" return "/"
+        text.Copy(self.directory)
     }
 
     fn overridden(self, entry String) bool {

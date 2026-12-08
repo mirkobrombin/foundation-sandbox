@@ -34,7 +34,7 @@ const status = box.Run("/usr/bin/id", arguments) else why {
 
 `Run` returns the exit status of the program, or 128 plus the signal that ended it. With
 `UnsharePid` the program runs as process 2 under an init that collects every process of the
-sandbox. Without `ChangeDirectory` it starts in `/`.
+sandbox. Without `ChangeDirectory` it starts in `/`. `PWD` is set to the directory it starts in.
 
 Read-only binds keep the mount flags the kernel locks in a user namespace (`nosuid`, `nodev`,
 `noexec` and the access time flags), and apply to every mount below the bound path.
