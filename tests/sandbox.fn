@@ -52,3 +52,10 @@ test "argument vectors end every entry with a NUL byte" {
     entries.Append("bc")
     expect(vector(entries) == "a\0bc\0")
 }
+
+test "a cleared environment keeps only the variables set" {
+    var sandbox = New()
+    sandbox.ClearEnvironment()
+    sandbox.SetVariable("GIO_USE_VFS", "local")
+    expect(sandbox.environment() == "GIO_USE_VFS=local\0")
+}

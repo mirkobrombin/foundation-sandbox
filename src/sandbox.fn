@@ -1,6 +1,7 @@
 package sandbox
 
 import linux
+import std.format
 import std.io
 import std.text
 import texts
@@ -20,6 +21,8 @@ struct Sandbox {
     directory String
     assignments texts.List
     removals texts.List
+    kept texts.List
+    cleared bool
     tied bool
 
     fn add(&self, kind String, source String, target String) void {
@@ -101,6 +104,17 @@ struct Sandbox {
     // Leaves a variable out of the program's environment.
     fn UnsetVariable(&self, name String) void {
         self.removals.Append(text.Copy(name))
+    }
+
+    // Starts the program with only the variables SetVariable gives it.
+    fn ClearEnvironment(&self) void {
+        self.cleared = true
+    }
+
+    // Passes an open descriptor to the program under the same number, even
+    // one that is closed when a program starts.
+    fn KeepDescriptor(&self, descriptor i32) void {
+        self.kept.Append(format.I32(descriptor))
     }
 
     // Kills the sandbox when the program that called Run ends.
@@ -212,6 +226,7 @@ struct Sandbox {
             }
         }
         dropBoundingSet()
+        keepDescriptors(self.kept)
         const environment = self.environment()
         const failed = linux.ExecuteWith(program, vector(arguments),
             environment)
@@ -225,7 +240,7 @@ struct Sandbox {
         while index < entries.Len() {
             const entry = entries.At(index)
             index += 1
-            if entry == "" || self.overridden(entry) continue
+            if self.cleared || entry == "" || self.overridden(entry) continue
             kept.Append(text.Copy(entry))
         }
         index = 0
@@ -253,6 +268,8 @@ fn New() Sandbox {
         directory = ""
         assignments = texts.NewList()
         removals = texts.NewList()
+        kept = texts.NewList()
+        cleared = false
         tied = false
     }
 }
@@ -356,4 +373,21 @@ fn dropBoundingSet() void {
 fn tie() void {
     // Without it the sandbox only outlives its caller, as when not asked.
     discard linux.EndWithParent(9)
+}
+
+// Clears close-on-exec on each descriptor, so the program receives it.
+fn keepDescriptors(kept texts.List) void {
+    var index = 0
+    while index < kept.Len() {
+        const descriptor = texts.ParseUnsigned(kept.At(index), 10, 31) else {
+            index += 1
+            continue
+        }
+        index += 1
+        // A descriptor that is not open stays closed, as it was.
+        // SAFETY: F_SETFD takes a descriptor number and a flag word.
+        unsafe {
+            discard syscall("fcntl", descriptor, 2, 0)
+        }
+    }
 }

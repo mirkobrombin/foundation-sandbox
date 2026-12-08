@@ -28,7 +28,8 @@ const status = box.Run("/usr/bin/id", arguments) else why {
 | `Bind`, `ReadOnlyBind`, `ReadOnlyBindIfPresent` | `--bind`, `--ro-bind`, `--ro-bind-try` |
 | `Symlink` | `--symlink` |
 | `ChangeDirectory` | `--chdir` |
-| `SetVariable`, `UnsetVariable` | `--setenv`, `--unsetenv` |
+| `SetVariable`, `UnsetVariable`, `ClearEnvironment` | `--setenv`, `--unsetenv`, `--clearenv` |
+| `KeepDescriptor` | an inherited descriptor, also one opened close-on-exec |
 | `EndWithParent` | `--die-with-parent` |
 
 `Run` returns the exit status of the program, or 128 plus the signal that ended it. With

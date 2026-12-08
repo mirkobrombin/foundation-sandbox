@@ -1,5 +1,5 @@
 format foundation.lock/v1
-root sandbox 0.1.0
+root sandbox 0.1.1
 target linux
 package linux 0.2.18 sha256:9513889ccdc4406297351ebeedf0f487e7f0c2b607a054756ab7fcba2e242112 registry foundation
 package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
