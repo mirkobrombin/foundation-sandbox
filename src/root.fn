@@ -1,0 +1,330 @@
+package sandbox
+
+import linux
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+fn oldRoot() String {
+    "/oldroot"
+}
+
+fn newRoot() String {
+    "/newroot"
+}
+
+fn recursive() u64 {
+    16384
+}
+
+fn slave() u64 {
+    524288
+}
+
+fn noSetUser() u64 {
+    2
+}
+
+fn noDevices() u64 {
+    4
+}
+
+fn noExecute() u64 {
+    8
+}
+
+// Turns a tmpfs mounted over the host's /tmp into the root, the host's
+// root under /oldroot, so that the host's /tmp stays reachable while the
+// steps read from it.
+fn prepareRoot() String {
+    const quiet = mountOrSay("", "/", "", recursive() | slave(), "")
+    if quiet != "" return quiet
+    const base = mountOrSay("tmpfs", "/tmp", "tmpfs", noSetUser() | noDevices(),
+        "mode=0755")
+    if base != "" return base
+    const made = makeTree("/tmp" + newRoot()) + makeTree("/tmp" + oldRoot())
+    if made != "" return made
+    const pivoted = linux.PivotRoot("/tmp", "/tmp" + oldRoot())
+    match pivoted {
+        Ok: {}
+        Err(why): {
+            return "cannot move to the new root: " + linux.Describe(why)
+        }
+    }
+    const moved = changeTo("/")
+    if moved != "" return moved
+    mountOrSay(newRoot(), newRoot(), "", linux.BindMount() | recursive(), "")
+}
+
+// Lets go of the host and makes the built tree the root.
+fn enterRoot() String {
+    const released = linux.Unmount(oldRoot(), linux.Detach())
+    match released {
+        Ok: {}
+        Err(why): {
+            return "cannot release the host root: " + linux.Describe(why)
+        }
+    }
+    const inside = changeTo(newRoot())
+    if inside != "" return inside
+    const pivoted = linux.PivotRoot(".", ".")
+    match pivoted {
+        Ok: {}
+        Err(why): {
+            return "cannot enter the new root: " + linux.Describe(why)
+        }
+    }
+    const dropped = linux.Unmount(".", linux.Detach())
+    match dropped {
+        Ok: {}
+        Err(why): {
+            return "cannot drop the build root: " + linux.Describe(why)
+        }
+    }
+    changeTo("/")
+}
+
+fn applyStep(kind String, source String, target String) String {
+    const at = newRoot() + target
+    if kind == "dir" return makeTree(at)
+    if kind == "symlink" return symlinkStep(source, at)
+    if kind == "tmpfs" return mountedTree("tmpfs", at, "tmpfs",
+        noSetUser() | noDevices(), "mode=0755")
+    if kind == "proc" return mountedTree("proc", at, "proc",
+        noSetUser() | noDevices() | noExecute(), "")
+    if kind == "dev" return devTree(at)
+    bindStep(kind, oldRoot() + source, at)
+}
+
+fn mountedTree(
+    source String,
+    target String,
+    kind String,
+    flags u64,
+    data String
+) String {
+    const made = makeTree(target)
+    if made != "" return made
+    mountOrSay(source, target, kind, flags, data)
+}
+
+fn symlinkStep(pointing String, path String) String {
+    const parent = makeTree(parentOf(path))
+    if parent != "" return parent
+    const linked = linux.SymbolicLink(pointing, path)
+    match linked {
+        Ok: ""
+        Err(why): "cannot link " + shown(path) + ": " + linux.Describe(why)
+    }
+}
+
+fn bindStep(kind String, source String, target String) String {
+    const found = linux.Status(source)
+    match found {
+        Ok(status): {
+            const made = bindTarget(target, status.IsDirectory())
+            if made != "" return made
+        }
+        Err(why): {
+            if kind == "ro-bind-try" return ""
+            return "cannot find " + shown(source) + ": " + linux.Describe(why)
+        }
+    }
+    const flags = linux.BindMount() | recursive()
+    const bound = mountOrSay(source, target, "", flags, "")
+    if bound != "" return bound
+    if kind == "bind" return ""
+    readOnlyTree(target)
+}
+
+fn bindTarget(target String, directory bool) String {
+    if directory return makeTree(target)
+    const parent = makeTree(parentOf(target))
+    if parent != "" return parent
+    if exists(target) return ""
+    const created = linux.WriteWhole(target, bytes.FromText(""))
+    match created {
+        Ok: ""
+        Err(why): "cannot create " + shown(target) + ": " + linux.Describe(why)
+    }
+}
+
+// Remounts the mount at target and every mount below it read-only,
+// keeping the flags the kernel locked when the mounts entered the user
+// namespace.
+fn readOnlyTree(target String) String {
+    const mounts = mountsUnder(target)
+    var index = 0
+    while index < mounts.Len() {
+        const entry = texts.Split(mounts.At(index), 9)
+        index += 1
+        const flags = linux.BindMount() | linux.Remount() | linux.ReadOnly() |
+            lockedFlags(entry.At(1))
+        const done = mountOrSay("none", entry.At(0), "", flags, "")
+        if done != "" return done
+    }
+    ""
+}
+
+// The mount points at or below target, each with its per-mount options
+// after a tab, outermost first, read from /proc/self/mountinfo.
+fn mountsUnder(target String) texts.List {
+    const table = fs.ReadTextSync("/proc/self/mountinfo", 4194304) else {
+        return texts.NewList()
+    }
+    const lines = texts.Lines(table)
+    var found = texts.NewList()
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() < 6 continue
+        const point = unescapedPoint(fields.At(4))
+        if point == target || text.StartsWith(point, target + "/") {
+            found.Append(point + "\t" + fields.At(5))
+        }
+    }
+    found
+}
+
+fn lockedFlags(options String) u64 {
+    const names = texts.Split(options, 44)
+    var flags u64 = 0
+    var index = 0
+    while index < names.Len() {
+        flags = flags | optionFlag(names.At(index))
+        index += 1
+    }
+    flags
+}
+
+fn optionFlag(name String) u64 {
+    const table = texts.Split("nosuid=2 nodev=4 noexec=8 noatime=1024 " +
+        "nodiratime=2048 relatime=2097152 strictatime=16777216", 32)
+    var index = 0
+    while index < table.Len() {
+        const entry = texts.Cut(table.At(index), "=")
+        index += 1
+        if entry.Before != name continue
+        const flag = texts.ParseUnsigned(entry.After, 10, 64) else {
+            return 0
+        }
+        return flag
+    }
+    0
+}
+
+// Undoes the octal escapes mountinfo writes for space, tab, newline and
+// backslash.
+fn unescapedPoint(value String) String {
+    const space = texts.Replace(value, "\\040", " ")
+    const tab = texts.Replace(space, "\\011", "\t")
+    const line = texts.Replace(tab, "\\012", "\n")
+    texts.Replace(line, "\\134", "\\")
+}
+
+fn devTree(at String) String {
+    const base = mountedTree("tmpfs", at, "tmpfs", noSetUser() | noDevices(),
+        "mode=0755")
+    if base != "" return base
+    const nodes = texts.Split("null zero full random urandom tty", 32)
+    var index = 0
+    while index < nodes.Len() {
+        const node = nodes.At(index)
+        index += 1
+        const host = oldRoot() + "/dev/" + node
+        const bound = bindStep("bind", host, at + "/" + node)
+        if bound != "" return bound
+    }
+    const linked = devLinks(at)
+    if linked != "" return linked
+    const shared = makeTree(at + "/shm")
+    if shared != "" return shared
+    const terminals = mountedTree("devpts", at + "/pts", "devpts",
+        noSetUser() | noExecute(), "newinstance,ptmxmode=0666,mode=620")
+    if terminals != "" return terminals
+    symlinkStep("pts/ptmx", at + "/ptmx")
+}
+
+fn devLinks(at String) String {
+    const links = texts.Split("fd=/proc/self/fd stdin=/proc/self/fd/0 " +
+        "stdout=/proc/self/fd/1 stderr=/proc/self/fd/2 core=/proc/kcore", 32)
+    var index = 0
+    while index < links.Len() {
+        const link = texts.Cut(links.At(index), "=")
+        index += 1
+        const made = symlinkStep(link.After, at + "/" + link.Before)
+        if made != "" return made
+    }
+    ""
+}
+
+fn makeTree(path String) String {
+    const parts = texts.Split(path, 47)
+    var built = ""
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        index += 1
+        if part == "" continue
+        built = built + "/" + part
+        const made = linux.MakeDirectory(built, 493)
+        match made {
+            Ok: {}
+            Err(why): {
+                if !exists(built) {
+                    return "cannot create " + shown(built) + ": " +
+                        linux.Describe(why)
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn parentOf(path String) String {
+    const parts = texts.Split(path, 47)
+    if parts.Len() < 2 return "/"
+    const last = parts.At(parts.Len() - 1)
+    texts.Slice(path, 0, text.ByteLen(path) - text.ByteLen(last) - 1)
+}
+
+fn changeTo(path String) String {
+    const moved = linux.ChangeDirectory(path)
+    match moved {
+        Ok: ""
+        Err(why): "cannot change to " + shown(path) + ": " + linux.Describe(why)
+    }
+}
+
+fn mountOrSay(
+    source String,
+    target String,
+    kind String,
+    flags u64,
+    data String
+) String {
+    const mounted = linux.Mount(source, target, kind, flags, data)
+    match mounted {
+        Ok: ""
+        Err(why): "cannot mount " + shown(target) + ": " + linux.Describe(why)
+    }
+}
+
+// A path as the program inside will see it.
+fn shown(path String) String {
+    if text.StartsWith(path, newRoot() + "/") return texts.Slice(path,
+        text.ByteLen(newRoot()), text.ByteLen(path))
+    if text.StartsWith(path, oldRoot() + "/") return texts.Slice(path,
+        text.ByteLen(oldRoot()), text.ByteLen(path))
+    text.Copy(path)
+}
+
+fn exists(path String) bool {
+    const found = linux.Status(path)
+    match found {
+        Ok(_): true
+        Err(_): false
+    }
+}

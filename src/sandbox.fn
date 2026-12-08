@@ -1,0 +1,359 @@
+package sandbox
+
+import linux
+import std.io
+import std.text
+import texts
+
+// A program to run with a file system of its own, built step by step in
+// the order the steps were added, the way bubblewrap builds one.
+//
+// The program always gets a new user and mount namespace; Run leaves the
+// namespaces of the calling program as they were. The user and group ids
+// map to themselves, so files keep their owners. The program runs with no
+// capabilities and cannot gain privileges through set-user-ID files.
+struct Sandbox {
+    namespaces u64
+    kinds texts.List
+    sources texts.List
+    targets texts.List
+    directory String
+    assignments texts.List
+    removals texts.List
+    tied bool
+
+    fn add(&self, kind String, source String, target String) void {
+        self.kinds.Append(text.Copy(kind))
+        self.sources.Append(text.Copy(source))
+        self.targets.Append(text.Copy(target))
+    }
+
+    // Gives the program its own System V IPC objects and POSIX message
+    // queues.
+    fn UnshareIpc(&self) void {
+        self.namespaces = self.namespaces | linux.NewIpcNamespace()
+    }
+
+    // Gives the program a network of its own, with only a loopback
+    // interface, which is up.
+    fn UnshareNet(&self) void {
+        self.namespaces = self.namespaces | linux.NewNetworkNamespace()
+    }
+
+    // Gives the program process ids of its own: it sees only the processes
+    // it starts, under an init that collects them.
+    fn UnsharePid(&self) void {
+        self.namespaces = self.namespaces | linux.NewProcessNamespace()
+    }
+
+    // Creates a directory, and the ones above it.
+    fn Directory(&self, path String) void {
+        self.add("dir", "", path)
+    }
+
+    // Mounts an empty file system in memory.
+    fn Tmpfs(&self, path String) void {
+        self.add("tmpfs", "", path)
+    }
+
+    // Mounts the process file system of the program's process ids.
+    fn Proc(&self, path String) void {
+        self.add("proc", "", path)
+    }
+
+    // Mounts a minimal device tree: null, zero, full, random, urandom and
+    // tty from the host, a private pts instance with its ptmx, shm, and the
+    // fd, stdin, stdout, stderr and core links.
+    fn Dev(&self, path String) void {
+        self.add("dev", "", path)
+    }
+
+    // Shows a host file or directory, writable as on the host.
+    fn Bind(&self, source String, target String) void {
+        self.add("bind", source, target)
+    }
+
+    // Shows a host file or directory, and every mount below it, read-only.
+    fn ReadOnlyBind(&self, source String, target String) void {
+        self.add("ro-bind", source, target)
+    }
+
+    // Like ReadOnlyBind, skipped when the host has nothing at source.
+    fn ReadOnlyBindIfPresent(&self, source String, target String) void {
+        self.add("ro-bind-try", source, target)
+    }
+
+    // Creates a symbolic link at path pointing to target.
+    fn Symlink(&self, target String, path String) void {
+        self.add("symlink", target, path)
+    }
+
+    // Starts the program in this directory instead of /.
+    fn ChangeDirectory(&self, path String) void {
+        self.directory = text.Copy(path)
+    }
+
+    // Gives a variable of the program's environment a value.
+    fn SetVariable(&self, name String, value String) void {
+        self.assignments.Append(name + "=" + value)
+    }
+
+    // Leaves a variable out of the program's environment.
+    fn UnsetVariable(&self, name String) void {
+        self.removals.Append(text.Copy(name))
+    }
+
+    // Kills the sandbox when the program that called Run ends.
+    fn EndWithParent(&self) void {
+        self.tied = true
+    }
+
+    // Runs `program` with `arguments`, the name it sees first, inside the
+    // sandbox, and waits for it. Returns its exit status, 128 plus the
+    // signal that ended it, or 1 when the sandbox could not be built, after
+    // printing why on standard error.
+    fn Run(self, program String, arguments texts.List) Result<i32, String> {
+        const monitor = linux.Fork() else why {
+            return .Err("cannot start the sandbox: " + linux.Describe(why))
+        }
+        if monitor == 0 {
+            linux.ExitNow(self.monitor(program, arguments))
+        }
+        const ended = linux.WaitFor(monitor) else why {
+            return .Err("cannot wait for the sandbox: " + linux.Describe(why))
+        }
+        .Ok(statusOf(ended))
+    }
+
+    fn monitor(self, program String, arguments texts.List) i32 {
+        if self.tied {
+            tie()
+        }
+        const user = linux.UserId()
+        const group = linux.GroupId()
+        const flags = linux.NewUserNamespace() | linux.NewMountNamespace() |
+            self.namespaces
+        const unshared = linux.Unshare(flags)
+        match unshared {
+            Ok: {}
+            Err(why): {
+                return fail("cannot create the namespaces: " +
+                    linux.Describe(why))
+            }
+        }
+        const mapped = mapIdentity(user, group)
+        if mapped != "" return fail(mapped)
+        const init = linux.Fork() else why {
+            return fail("cannot start the init: " + linux.Describe(why))
+        }
+        if init == 0 {
+            linux.ExitNow(self.init(program, arguments))
+        }
+        const ended = linux.WaitFor(init) else {
+            return 1
+        }
+        statusOf(ended)
+    }
+
+    fn init(self, program String, arguments texts.List) i32 {
+        if self.tied {
+            tie()
+        }
+        if (self.namespaces & linux.NewNetworkNamespace()) != 0 {
+            const loopback = raiseLoopback()
+            if loopback != "" return fail(loopback)
+        }
+        const built = self.build()
+        if built != "" return fail(built)
+        const started = linux.Fork() else why {
+            return fail("cannot start " + program + ": " + linux.Describe(why))
+        }
+        if started == 0 {
+            linux.ExitNow(self.launch(program, arguments))
+        }
+        collectUntil(started)
+    }
+
+    fn build(self) String {
+        const prepared = prepareRoot()
+        if prepared != "" return prepared
+        var index = 0
+        while index < self.kinds.Len() {
+            const failure = applyStep(self.kinds.At(index),
+                self.sources.At(index), self.targets.At(index))
+            if failure != "" return failure
+            index += 1
+        }
+        enterRoot()
+    }
+
+    fn launch(self, program String, arguments texts.List) i32 {
+        if self.tied {
+            tie()
+        }
+        var directory = "/"
+        if self.directory != "" {
+            directory = text.Copy(self.directory)
+        }
+        const moved = linux.ChangeDirectory(directory)
+        match moved {
+            Ok: {}
+            Err(why): {
+                return fail("cannot change to " + directory + ": " +
+                    linux.Describe(why))
+            }
+        }
+        const locked = linux.ForbidNewPrivileges()
+        match locked {
+            Ok: {}
+            Err(why): {
+                return fail("cannot forbid new privileges: " +
+                    linux.Describe(why))
+            }
+        }
+        dropBoundingSet()
+        const environment = self.environment()
+        const failed = linux.ExecuteWith(program, vector(arguments),
+            environment)
+        fail("cannot run " + program + ": " + linux.Describe(failed))
+    }
+
+    fn environment(self) String {
+        const entries = texts.Split(linux.Environment(), 0)
+        var kept = texts.NewList()
+        var index = 0
+        while index < entries.Len() {
+            const entry = entries.At(index)
+            index += 1
+            if entry == "" || self.overridden(entry) continue
+            kept.Append(text.Copy(entry))
+        }
+        index = 0
+        while index < self.assignments.Len() {
+            kept.Append(text.Copy(self.assignments.At(index)))
+            index += 1
+        }
+        vector(kept)
+    }
+
+    fn overridden(self, entry String) bool {
+        const name = text.Copy(texts.Cut(entry, "=").Before)
+        listed(self.removals, name) || listed(names(self.assignments), name)
+    }
+}
+
+// An empty sandbox: run as it is, it shows the program nothing but an empty
+// root directory.
+fn New() Sandbox {
+    Sandbox {
+        namespaces = 0
+        kinds = texts.NewList()
+        sources = texts.NewList()
+        targets = texts.NewList()
+        directory = ""
+        assignments = texts.NewList()
+        removals = texts.NewList()
+        tied = false
+    }
+}
+
+fn names(assignments texts.List) texts.List {
+    var found = texts.NewList()
+    var index = 0
+    while index < assignments.Len() {
+        found.Append(text.Copy(texts.Cut(assignments.At(index), "=").Before))
+        index += 1
+    }
+    found
+}
+
+fn listed(list texts.List, value String) bool {
+    var index = 0
+    while index < list.Len() {
+        if list.Is(index, value) return true
+        index += 1
+    }
+    false
+}
+
+fn vector(entries texts.List) String {
+    var joined = ""
+    var index = 0
+    while index < entries.Len() {
+        joined = joined + entries.At(index) + "\0"
+        index += 1
+    }
+    joined
+}
+
+fn statusOf(ended linux.Ended) i32 {
+    if ended.Signal != 0 return 128 + ended.Signal
+    ended.Code
+}
+
+fn fail(message String) i32 {
+    // A closed standard error leaves nobody to tell.
+    discard io.WriteStderrText("sandbox: " + message + "\n")
+    1
+}
+
+fn mapIdentity(user u32, group u32) String {
+    const denied = linux.DenySetGroups(0)
+    match denied {
+        Ok: {}
+        Err(why): {
+            return "cannot deny setgroups: " + linux.Describe(why)
+        }
+    }
+    const users = linux.WriteIdMap(0, "uid_map", identityLine(user))
+    match users {
+        Ok: {}
+        Err(why): {
+            return "cannot map the user id: " + linux.Describe(why)
+        }
+    }
+    const groups = linux.WriteIdMap(0, "gid_map", identityLine(group))
+    match groups {
+        Ok: {}
+        Err(why): {
+            return "cannot map the group id: " + linux.Describe(why)
+        }
+    }
+    ""
+}
+
+fn identityLine(id u32) String {
+    const shown = texts.FormatUnsigned(u64.From(id), 10)
+    shown + " " + shown + " 1\n"
+}
+
+// Collects every process of the namespace until `main` ends, and returns
+// its status, as an init does.
+fn collectUntil(main i32) i32 {
+    while true {
+        const ended = linux.WaitFor(-1) else {
+            return 1
+        }
+        if ended.Process == main return statusOf(ended)
+    }
+    1
+}
+
+// Empties the capability bounding set, so the program cannot hold any
+// capability after it starts, even as user 0.
+fn dropBoundingSet() void {
+    var capability = 0
+    while capability < 64 {
+        // Numbers past the last capability the kernel knows fail with EINVAL.
+        // SAFETY: PR_CAPBSET_DROP takes only a capability number.
+        unsafe {
+            discard syscall("prctl", 24, capability, 0, 0, 0)
+        }
+        capability += 1
+    }
+}
+
+fn tie() void {
+    // Without it the sandbox only outlives its caller, as when not asked.
+    discard linux.EndWithParent(9)
+}

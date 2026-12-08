@@ -1,0 +1,54 @@
+package sandbox
+
+import texts
+
+test "mount options turn into the flags a read-only remount must keep" {
+    expect(lockedFlags("rw,nosuid,nodev,relatime") == 2097158)
+    expect(lockedFlags("ro,noexec,noatime") == 1032)
+    expect(lockedFlags("rw") == 0)
+}
+
+test "mountinfo escapes are undone" {
+    expect(unescapedPoint("/media/my\\040disk") == "/media/my disk")
+    expect(unescapedPoint("/a\\134b\\011c") == "/a\\b\tc")
+}
+
+test "the parent of a path keeps everything before the last part" {
+    expect(parentOf("/newroot/usr/lib") == "/newroot/usr")
+    expect(parentOf("/newroot") == "")
+}
+
+test "paths are shown as the program inside sees them" {
+    expect(shown("/newroot/usr/bin") == "/usr/bin")
+    expect(shown("/oldroot/etc/ld.so.cache") == "/etc/ld.so.cache")
+    expect(shown("/tmp") == "/tmp")
+}
+
+test "user and group ids map to themselves" {
+    expect(identityLine(1000) == "1000 1000 1\n")
+}
+
+test "the loopback request is a 32 byte RTM_NEWLINK asking for IFF_UP" {
+    const request = linkUpRequest(1) else {
+        expect(false)
+        return
+    }
+    expect(texts.Hex(request) ==
+        "20000000100005000100000000000000000000000100000001000000" + "01000000")
+}
+
+test "the environment drops unset variables and replaces set ones" {
+    var sandbox = New()
+    sandbox.UnsetVariable("TMPDIR")
+    sandbox.SetVariable("GIO_USE_VFS", "local")
+    expect(sandbox.overridden("TMPDIR=/tmp"))
+    expect(sandbox.overridden("GIO_USE_VFS=gvfs"))
+    expect(!sandbox.overridden("HOME=/home/user"))
+}
+
+test "argument vectors end every entry with a NUL byte" {
+    var entries = texts.NewList()
+    entries.Append("a")
+    entries.Append("bc")
+    expect(vector(entries) == "a\0bc\0")
+}

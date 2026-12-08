@@ -1,0 +1,75 @@
+package sandbox
+
+import linux
+import std.bytes
+import texts
+
+// Brings up the loopback interface of a new network namespace, which is
+// always its first interface, with a RTM_NEWLINK request.
+fn raiseLoopback() String {
+    const socket = linux.RouteSocket() else why {
+        return "cannot open a route socket: " + linux.Describe(why)
+    }
+    const request = linkUpRequest(1) else {
+        return "cannot build the loopback request"
+    }
+    const sent = linux.WriteAll(socket.Descriptor(), request)
+    match sent {
+        Ok: {}
+        Err(why): {
+            return "cannot bring up loopback: " + linux.Describe(why)
+        }
+    }
+    const reply = linux.ReadSome(socket.Descriptor(), 4096) else why {
+        return "cannot bring up loopback: " + linux.Describe(why)
+    }
+    const code = acknowledgement(reply)
+    if code == 0 return ""
+    "cannot bring up loopback: error " + texts.FormatUnsigned(code, 10)
+}
+
+// A netlink header and an ifinfomsg asking for IFF_UP on the interface.
+fn linkUpRequest(index u64) Result<own bytes.Bytes, String> {
+    const builder = bytes.NewBuilder(32) else {
+        return .Err("no memory")
+    }
+    var request = builder
+    putNumber(&request, 32, 4)
+    putNumber(&request, 16, 2)
+    putNumber(&request, 5, 2)
+    putNumber(&request, 1, 4)
+    putNumber(&request, 0, 4)
+    putNumber(&request, 0, 4)
+    putNumber(&request, index, 4)
+    putNumber(&request, 1, 4)
+    putNumber(&request, 1, 4)
+    const made = request.Finish() else {
+        return .Err("no memory")
+    }
+    .Ok(made)
+}
+
+fn putNumber(&builder bytes.Builder, value u64, size u64) void {
+    var index u64 = 0
+    while index < size {
+        // Sized for the whole request above, the builder always has room.
+        discard builder.WriteByte((value >> (index * 8)) & 255)
+        index += 1
+    }
+}
+
+// The error number of a netlink acknowledgement, 0 when the kernel agreed.
+fn acknowledgement(reply bytes.Bytes) u64 {
+    var code u64 = 0
+    var index u64 = 0
+    while index < 4 {
+        const byte = reply.At(16 + index) else {
+            return 1
+        }
+        code = code | (byte << (index * 8))
+        index += 1
+    }
+    if code == 0 return 0
+    const whole u64 = 4294967296
+    whole - code
+}
